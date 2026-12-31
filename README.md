@@ -1,100 +1,90 @@
-# super-phone
+# Super Phone — Android quick setup (MVP)
 
-Control your Android phone by typing simple commands from your Mac, over your own private Tailscale network. Every action asks you to confirm first by typing `y`.
+Control **your own** Android from a Mac or another trusted device using plain text over your private Tailscale network. No Grok, AI provider, cloud brain, API subscription, public port, root access or shared account is needed for this version. Every supported action gets a preview and waits for a separate `y`.
 
-Examples: `open maps`, `brightness 40%`, `torch on`, `url https://example.com`, `text 5551234567 Running late`.
+## 1. Tailscale FIRST
 
-## Before you start
+1. Go to [tailscale.com](https://tailscale.com/) and create **your own account**. This creates a private tailnet (your personal network). Do not join anyone else's network for this setup.
+2. On Android install [Tailscale](https://play.google.com/store/apps/details?id=com.tailscale.ipn). Open it and join your account. Approve Android's VPN prompt and turn the connection on.
+3. If you want to use an **auth key** instead of normal sign-in: in your own [Tailscale Keys page](https://login.tailscale.com/admin/settings/keys), generate a one-time, short-expiry, non-reusable key. On the Tailscale Android sign-in screen, tap the three dots → **Use an auth key**, paste the key and confirm. See the [official mobile auth-key instructions](https://tailscale.com/docs/features/access-control/auth-keys#register-a-mobile-device-with-the-auth-key). Never paste that key into Termux, a chat, this installer, or a shared file. If your phone is already signed in, skip this; it already has its own authenticated node.
+4. Look at the IP at the top of the Tailscale phone app (it starts with `100.`). Write it down. It is your **phone IP**.
+5. On your Mac install [Tailscale](https://tailscale.com/download) and sign in to the same tailnet. Find the Mac's `100.x.x.x` address in the Tailscale devices list. This is your **controller IP**. You can add other personally trusted devices later using your account.
 
-You need an Android phone and a Mac (or any computer).
+Android owns the VPN and its credential store. Termux cannot sign into the Tailscale Android app, accept a VPN dialog, or silently grant Android permissions, so those steps must happen in the apps. The installer uses your already-authenticated phone IP and restricts requests to the controller IPs you enter.
 
-## Setup steps
+## 2. Install Termux
 
-1. **Create a Tailscale account.** Go to https://tailscale.com and sign up (Google, Apple, or email works). This creates your own private network, called a tailnet.
+1. On Android open [F-Droid](https://f-droid.org/) and install it. Android may ask you to allow installing apps from that browser; approve only the official F-Droid download.
+2. In F-Droid install **[Termux](https://f-droid.org/packages/com.termux/)** and **[Termux:API](https://f-droid.org/packages/com.termux.api/)**. Install both from the same source; do not mix F-Droid, GitHub or Play Store packages. Open Termux:API once.
+3. In Android Settings → Apps → Termux:API → Permissions, allow permissions needed for your actions (Camera for flashlight, SMS and Phone if you want direct SMS). For brightness, also allow **Modify system settings** under Settings → Apps → Special app access. Only grant permissions you want to use. Direct SMS can charge your carrier; preparing an SMS does not send it.
+4. Open Termux. On a new installation, wait until it finishes preparing the terminal.
 
-2. **Put the phone on your tailnet.** On the phone, install **Tailscale** from the Google Play Store. Open it, sign in with the same account, and turn the switch ON. Allow the VPN prompt if Android asks.
-   This step is manual: Termux cannot sign in to the Tailscale app for you.
+## 3. One command to install
 
-3. **Install Termux and Termux:API from F-Droid.** Do not use the Play Store versions; they are outdated.
-   - On the phone, open https://f-droid.org in the browser and install the F-Droid app.
-   - In F-Droid, install **Termux**.
-   - In F-Droid, install **Termux:API**. (Both must come from the same place.)
+Paste this **one line into Termux** and press Enter:
 
-4. **Run the installer.** Open Termux and paste this line, then press Enter:
+```sh
+curl -fL --proto '=https' https://raw.githubusercontent.com/patriotnewsactivism/super-phone/setup-v1/install.sh -o "$HOME/super-phone-setup.sh" && bash "$HOME/super-phone-setup.sh"
+```
 
-   ```
-   bash <(curl -fsSL https://raw.githubusercontent.com/patriotnewsactivism/super-phone/main/install.sh)
-   ```
+The release installer is self-contained. It asks for the phone and trusted controller Tailscale addresses (no auth key), pauses for the Android storage permission, installs dependencies, writes the local listener, creates a Termux-managed service, starts it, and prints the test command once the listener is ready. Tap **Allow** when the storage permission appears; if you decline, the setup stops and you can rerun it after granting access.
 
-5. **Approve the storage pop-up.** If Android asks to allow Termux to access files, tap **Allow**.
+If you already have an older Super Phone listener running, the new installer stops its own supervised service only. If port 7777 is still occupied, stop the old listener from its original Termux session first; do not kill unrelated processes.
 
-6. **Allow Termux:API permissions.** Open the Termux:API app once. Then go to Android Settings, Apps, Termux:API, Permissions, and allow what it asks for. For brightness, also allow **Modify system settings** (Settings, Apps, Special app access, Modify system settings, Termux:API).
+## 4. Test from your Mac
 
-7. **Write down the IP.** At the end, the installer prints your phone's Tailscale IP (like `100.73.14.36`) and a test line.
+Open Terminal on the Mac. Replace `100.73.14.36` with **your phone IP** from step 1 (the installer prints the exact line):
 
-8. **Test from your Mac.**
-   - Install Tailscale on the Mac from https://tailscale.com/download and sign in with the **same** account.
-   - Open Terminal and type (use your phone's IP):
+```sh
+nc 100.73.14.36 7777
+```
 
-     ```
-     nc 100.73.14.36 7777
-     ```
+Type `open maps`, press Enter. It should say:
 
-   - Type `open maps` and press Enter.
-   - It replies `About to run: ... Type y to fire:`. Type `y` and press Enter. Google Maps opens on the phone.
-   - Type anything other than `y` to cancel. Type `quit` to disconnect.
+```text
+About to run: open Google Maps. Type y to fire:
+```
 
-## Voice control
+Read the preview. Type `y` and press Enter. Google Maps should open on the unlocked phone if installed and Android permits launching an app. Type any other answer to cancel; test this once too. Disconnect with `quit`. A disconnection, missing/invalid approval or 60-second approval timeout never executes that request.
 
-Talk to your phone and it works out the command, even if you say it sloppily. It reads the command back out loud and only runs it after you say "yes".
-
-Voice control has two parts:
-
-- **The brain** runs on a computer on your Tailscale network (not on the phone). It turns speech text into a command. It needs an OpenRouter API key in the `OPENROUTER_API_KEY` environment variable. Start it with `brain/start-brain.sh`. It listens on port 7788.
-- **The voice loop** runs on the phone (`~/bin/wtp-voice`). It listens with the microphone, asks the brain, speaks the answer, listens for "yes", and then sends the command to the listener. If the brain can't be reached, it passes your words straight to the listener's own keyword matching.
-
-Setup:
-
-1. Install **Termux:API** (same source as Termux, usually F-Droid) and open it once.
-2. Android Settings, Apps, Termux:API, Permissions: allow **Microphone**. Allow notifications too if asked.
-3. Install **Termux:Widget** from the same source as Termux. Long-press the home screen, choose Widgets, find Termux:Widget, and drag it onto the home screen.
-4. The shortcut **Super-Phone** is installed at `~/.shortcuts/Super-Phone`. Tap it on the widget to start talking.
-5. Say something like "pull up the map thing". The phone says "Opening Maps. Say yes to go." Say "yes", "yeah", "yep", "do it", or "go" to run it. Anything else cancels.
-6. Say "stop listening" or "goodbye" to stop.
-
-You can also start it in Termux with `~/bin/wtp-voice`. To test without talking: `~/bin/wtp-voice --text "uh pull up the map thing" --answer yes`.
-
-Limits: voice control can only do what the listener can do (open apps, home, brightness, flashlight, volume, web pages, texts). It cannot tap or swipe arbitrary spots on the screen. Apps may not come to the front unless Termux has the "Display over other apps" permission.
+If Android blocks background app launches, keep Termux visible and the phone unlocked. Some Android versions may require the owner to grant a relevant display permission; don't disable security protections. A successful request means Android reported no error, not that the app was visibly opened or an SMS was delivered.
 
 ## Commands
 
-| Type this | What happens |
+| Type this | Result after approval |
 |---|---|
-| `open maps`, `chrome`, `youtube`, `gmail`, `camera`, `settings`, `phone`, `messages`, `termux`, `tailscale`, `home` | Opens that app |
-| `brightness 40%` or `brightness 100` | Sets brightness (percent or 0-255) |
+| `open maps`, `chrome`, `youtube`, `gmail`, `camera`, `settings`, `phone`, `messages`, `termux`, `tailscale`, `home` | Open an installed app or Android screen |
+| `brightness 40%` or `brightness 100` | Set brightness |
 | `torch on` / `torch off` | Flashlight |
-| `volume 7` or `volume 3 ring` | Volume 0-15 |
-| `url https://example.com` | Opens a web page |
-| `text 5551234567 Hello` | Opens the Messages app with the text filled in; you tap Send |
-| `sendtext 5551234567 Hello` | Sends the SMS directly after you type `y` |
-| `help` | Lists commands |
+| `volume 7` / `volume 3 ring` | Set the specified audio stream; hardware limits vary |
+| `url https://example.com` | Open in the browser |
+| `text +15551234567 Running late` | Open a draft; tap Send yourself |
+| `sendtext +15551234567 Running late` | Direct SMS after explicit `y`, only with manually granted SMS permission |
+| `help` / `quit` | List commands / disconnect (no Android action) |
 
-Every request and decision is logged on the phone in `~/.wtp-exec/log.txt`.
+Use a real destination only when you intend to send a text. Every action is from a fixed command list; arbitrary terminal commands, taps, swipes, calls, files, and app installation are outside this MVP. The service isn't a public API and does not contact any AI model.
 
-## Troubleshooting
+## 5. Keep it running or turn it off
 
-- **"Connection refused" or "nc: connect failed"**: the listener isn't running. Open Termux and run `wtp-listen &`, or just close and reopen Termux (it starts automatically when Termux opens).
-- **Times out / can't reach the IP**: check Tailscale is ON on both the phone and the Mac, and both use the same account. Check the IP in the Tailscale app.
-- **Listener stops after a while**: Android may stop Termux in the background. Turn off battery optimization for Termux (Settings, Apps, Termux, Battery, Unrestricted). For starting after reboot, install **Termux:Boot** from F-Droid.
-- **Brightness, torch, or volume fails**: install the Termux:API app from the same source as Termux and grant its permissions (step 6).
-- **Tailscale IP changed**: run the installer line again.
+- On the phone, open Termux again to start its service supervisor after an app restart. Android may suspend background activity; set Termux battery usage to **Unrestricted** only if you want ongoing access. An Android reboot may need Termux reopened; unattended boot is not promised.
+- Pause it: `sv down super-phone`
+- Resume: `sv up super-phone`
+- Disable automatic starts: `sv-disable super-phone` (disconnect Tailscale for immediate network isolation).
+- Add or replace controller devices: join them to your own tailnet, then rerun the installer and enter their IPs separated by spaces; existing logs are retained. Remove old controller IPs when retiring a device. Only list devices you trust.
+- Review the private request audit from Termux: `cat ~/.wtp-exec/log.txt`. It records timestamp, controller, request ID, recognized request, decision and result; SMS contents and URL details are omitted. No telemetry is sent by the listener.
+- If it fails, run `sv status super-phone` and `tail -20 ~/.wtp-exec/listener.out`. Check both Tailscale apps are connected, the phone allows incoming connections, and the addresses match the ones entered. The service refuses to listen on Wi-Fi or all interfaces. If Tailscale cannot bind to your phone's IP, stop and request help rather than opening a public port.
 
-## Limits
+### Security boundary
 
-- The phone only listens on its Tailscale address, so only devices on your tailnet can reach it. Anyone on your tailnet who connects can send commands, but each one still needs `y`.
-- Some apps (like Maps) may not open if they aren't installed.
-- `sendtext` sends a real SMS, which may cost money. The default `text` command only prepares the message.
+The phone owner controls the tailnet membership and the local allowlist of trusted controller addresses. Tailscale carries the network authentication/encryption; the listener is intentionally not a public web service. The `y` approval comes from the controller terminal, so only approve on a controller you personally operate or explicitly trust. Do not share the tailnet with untrusted devices. The installer never collects a Tailscale auth key or any AI credential.
 
-## License
+### Developer verification
 
-MIT
+```sh
+bash -n install.sh
+python3 -m unittest discover -s tests -v
+```
+
+Offline tests exercise the same text protocol over TCP with all Android actions mocked. Real Android VPN binding, permissions, app launches, SMS and service behavior need the on-device acceptance test above. No SMS was sent in automated tests. The existing experimental `brain/` and `voice/` sources are unchanged and **not installed or used** by this no-provider MVP.
+
+MIT license.
