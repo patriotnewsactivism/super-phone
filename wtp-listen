@@ -52,7 +52,7 @@ def detect_tailnet_ip():
     return None
 
 def launch(pkg):
-    return ["monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"]
+    return ["am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-p", pkg]
 
 # Apps: keyword -> (label, argv)
 APPS = {
