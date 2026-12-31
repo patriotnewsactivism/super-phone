@@ -44,6 +44,28 @@ You need an Android phone and a Mac (or any computer).
    - It replies `About to run: ... Type y to fire:`. Type `y` and press Enter. Google Maps opens on the phone.
    - Type anything other than `y` to cancel. Type `quit` to disconnect.
 
+## Voice control
+
+Talk to your phone and it works out the command, even if you say it sloppily. It reads the command back out loud and only runs it after you say "yes".
+
+Voice control has two parts:
+
+- **The brain** runs on a computer on your Tailscale network (not on the phone). It turns speech text into a command. It needs an OpenRouter API key in the `OPENROUTER_API_KEY` environment variable. Start it with `brain/start-brain.sh`. It listens on port 7788.
+- **The voice loop** runs on the phone (`~/bin/wtp-voice`). It listens with the microphone, asks the brain, speaks the answer, listens for "yes", and then sends the command to the listener. If the brain can't be reached, it passes your words straight to the listener's own keyword matching.
+
+Setup:
+
+1. Install **Termux:API** (same source as Termux, usually F-Droid) and open it once.
+2. Android Settings, Apps, Termux:API, Permissions: allow **Microphone**. Allow notifications too if asked.
+3. Install **Termux:Widget** from the same source as Termux. Long-press the home screen, choose Widgets, find Termux:Widget, and drag it onto the home screen.
+4. The shortcut **Super-Phone** is installed at `~/.shortcuts/Super-Phone`. Tap it on the widget to start talking.
+5. Say something like "pull up the map thing". The phone says "Opening Maps. Say yes to go." Say "yes", "yeah", "yep", "do it", or "go" to run it. Anything else cancels.
+6. Say "stop listening" or "goodbye" to stop.
+
+You can also start it in Termux with `~/bin/wtp-voice`. To test without talking: `~/bin/wtp-voice --text "uh pull up the map thing" --answer yes`.
+
+Limits: voice control can only do what the listener can do (open apps, home, brightness, flashlight, volume, web pages, texts). It cannot tap or swipe arbitrary spots on the screen. Apps may not come to the front unless Termux has the "Display over other apps" permission.
+
 ## Commands
 
 | Type this | What happens |

@@ -1,0 +1,128 @@
+#!/data/data/com.termux/files/usr/bin/python
+# wtp-voice: voice loop for super-phone.
+# listen -> brain (box) -> speak confirmation -> listen for "yes" -> wtp-listen (with y).
+# Test without the microphone:
+#   wtp-voice --text "uh pull up the map thing" --answer yes
+#   wtp-voice --text "open maps" --answer no
+import argparse, datetime, json, os, re, socket, subprocess, sys, urllib.request
+
+BRAIN = os.environ.get("WTP_BRAIN", "http://100.93.58.31:7788")
+LISTEN_HOST = os.environ.get("WTP_LISTEN_HOST", "100.73.14.36")
+LISTEN_PORT = int(os.environ.get("WTP_PORT", "7777"))
+LOG = os.path.expanduser("~/.wtp-exec/log.txt")
+YES = {"yes", "yeah", "yep", "yup", "do it", "go", "sure", "ok", "okay", "confirm", "y"}
+EXIT = ("stop listening", "goodbye", "good bye", "stop voice", "exit", "quit")
+
+def log(msg):
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    with open(LOG, "a") as f:
+        f.write(datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S ") + "voice: " + msg + "\n")
+
+def speak(text, quiet=False):
+    print("SAY:", text, flush=True)
+    try:
+        subprocess.run(["termux-tts-speak", text], timeout=25, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as e:
+        log("tts failed: " + type(e).__name__)
+
+def hear(prompt_say):
+    speak(prompt_say)
+    try:
+        p = subprocess.run(["termux-speech-to-text"], capture_output=True, text=True, timeout=30)
+        out = (p.stdout or "").strip().splitlines()
+        text = out[-1].strip() if out else ""
+    except Exception as e:
+        log("stt failed: " + type(e).__name__)
+        text = ""
+    if text in ("}", "{", ""):
+        text = ""
+    print("HEARD:", repr(text), flush=True)
+    log("heard " + repr(text))
+    return text
+
+def ask_brain(text):
+    try:
+        req = urllib.request.Request(BRAIN + "/intent", data=json.dumps({"text": text}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            d = json.load(r)
+        log("brain " + repr(text) + " -> " + json.dumps(d))
+        return d.get("command"), d.get("say") or ""
+    except Exception as e:
+        log("brain unreachable (" + type(e).__name__ + "); using raw text")
+        return text, "I heard: " + text + ". Say yes to go."
+
+def listener(command):
+    s = socket.create_connection((LISTEN_HOST, LISTEN_PORT), timeout=40)
+    f = s.makefile("rw", encoding="utf-8", newline="\n")
+    try:
+        f.readline()  # greeting
+        f.write(command + "\n"); f.flush()
+        prompt = f.readline().strip()
+        if not prompt.startswith("About to run"):
+            extra = f.readline().strip()
+            return prompt + (" " + extra if extra else "")
+        f.write("y\n"); f.flush()
+        return f.readline().strip()
+    finally:
+        try: f.close()
+        except Exception: pass
+        s.close()
+
+def is_yes(ans):
+    a = re.sub(r"[^a-z ]", "", ans.lower()).strip()
+    return a in YES or any(a.startswith(w + " ") for w in ("yes", "yeah", "yep", "do it"))
+
+def one_turn(text, answer=None):
+    low = text.lower().strip(" .!")
+    if any(x in low for x in EXIT):
+        speak("Goodbye.")
+        log("exit")
+        return False
+    cmd, say = ask_brain(text)
+    if not cmd:
+        speak(say or "I didn't understand that.")
+        return True
+    if "say yes" not in say.lower():
+        say = say.rstrip(".") + ". Say yes to go."
+    if answer is None:
+        ans = hear(say)
+    else:
+        speak(say)
+        ans = answer
+        print("ANSWER (test):", ans, flush=True)
+    if not is_yes(ans):
+        log("cancelled " + repr(cmd) + " answer=" + repr(ans))
+        speak("Cancelled.")
+        return True
+    try:
+        res = listener(cmd)
+    except Exception as e:
+        res = "Could not reach the phone listener: " + type(e).__name__
+    log("fired " + repr(cmd) + " -> " + res)
+    print("RESULT:", res, flush=True)
+    speak("Done." if res.startswith("OK") else "That didn't work. " + res[:120])
+    return True
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--text", help="use this text instead of the microphone (one turn)")
+    ap.add_argument("--answer", help="use this as the spoken yes/no (test)")
+    ap.add_argument("--once", action="store_true", help="one turn, then exit")
+    a = ap.parse_args()
+    log("start" + (" (test --text)" if a.text else ""))
+    if a.text:
+        one_turn(a.text, a.answer)
+        return
+    speak("Super phone is listening.")
+    while True:
+        text = hear("Listening.")
+        if not text:
+            continue
+        if not one_turn(text):
+            break
+        if a.once:
+            break
+
+if __name__ == "__main__":
+    main()
