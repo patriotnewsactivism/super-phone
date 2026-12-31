@@ -24,7 +24,7 @@ Android owns the VPN and its credential store. Termux cannot sign into the Tails
 Paste this **one line into Termux** and press Enter:
 
 ```sh
-curl -fL --proto '=https' https://raw.githubusercontent.com/patriotnewsactivism/super-phone/setup-v1/install.sh -o "$HOME/super-phone-setup.sh" && bash "$HOME/super-phone-setup.sh"
+curl -fL --proto '=https' https://raw.githubusercontent.com/patriotnewsactivism/super-phone/main/install.sh -o "$HOME/super-phone-setup.sh" && bash "$HOME/super-phone-setup.sh"
 ```
 
 The release installer is self-contained. It asks for the phone and trusted controller Tailscale addresses (no auth key), pauses for the Android storage permission, installs dependencies, writes the local listener, creates a Termux-managed service, starts it, and prints the test command once the listener is ready. Tap **Allow** when the storage permission appears; if you decline, the setup stops and you can rerun it after granting access.
