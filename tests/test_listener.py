@@ -122,7 +122,7 @@ class ListenerTests(unittest.TestCase):
     def test_config_fail_closed(self):
         pathlib.Path(mod.IPFILE).write_text("100.64.1.1")
         pathlib.Path(mod.PEERFILE).write_text("100.64.1.2\n100.64.1.3")
-        self.assertEqual(mod.network_config(),("100.64.1.1",frozenset({"100.64.1.2","100.64.1.3"})))
+        self.assertEqual(mod.network_config(),("100.64.1.1",frozenset({"100.64.1.1","100.64.1.2","100.64.1.3"})))  # phone itself always allowed
         pathlib.Path(mod.PEERFILE).write_text("0.0.0.0")
         with self.assertRaises(ValueError): mod.network_config()
         pathlib.Path(mod.PEERFILE).write_text("100.64.1.2")
