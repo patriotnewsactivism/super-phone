@@ -141,9 +141,10 @@ def network_config():
         host = f.read().strip()
     with open(PEERFILE, encoding="utf-8") as f:
         peers = frozenset(f.read().split())
-    if not is_tailnet_ip(host) or not peers or any(not is_tailnet_ip(p) or p == host for p in peers):
+    if not is_tailnet_ip(host) or not peers or any(not is_tailnet_ip(p) for p in peers):
         raise ValueError("Invalid phone or controller Tailscale addresses")
-    return host, peers
+    # The phone itself is always allowed, so on-phone voice mode (wtp-voice) can connect.
+    return host, peers | {host}
 
 def launch(pkg):
     return ["am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-p", pkg]
