@@ -4,19 +4,30 @@
 # Every action comes from a fixed table or a strictly validated argument list,
 # and runs only after the client answers "y" to "About to run: ... Type y to fire:".
 # Restart: ~/bin/wtp-listen &
-import datetime, ipaddress, os, re, shlex, socket, subprocess, sys, threading
+import datetime, ipaddress, json, os, re, shlex, socket, subprocess, sys, threading, uuid
 from urllib.parse import quote, urlparse
 
-PORT = int(os.environ.get("WTP_PORT", "7777"))
+PORT = 7777
 STATE = os.path.expanduser("~/.wtp-exec")
 LOG = os.path.join(STATE, "log.txt")
 IPFILE = os.path.join(STATE, "tailscale_ip")
+PEERFILE = os.path.join(STATE, "allowed_peers")
+READY = os.path.join(STATE, "ready")
+LIMIT = 2048
+APPROVAL_TIMEOUT = 60
+LOG_LOCK = threading.Lock()
+SLOTS = threading.BoundedSemaphore(4)
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
 
-def log(msg):
-    os.makedirs(STATE, exist_ok=True)
-    with open(LOG, "a") as f:
-        f.write(datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+def log(event, **fields):
+    """One private, JSON-lines request audit; never store SMS bodies or URL queries."""
+    record = {"time": datetime.datetime.now(datetime.timezone.utc).isoformat(), "event": event, **fields}
+    with LOG_LOCK:
+        os.makedirs(STATE, mode=0o700, exist_ok=True)
+        fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(json.dumps(record, ensure_ascii=True) + "\n")
 
 def is_tailnet_ip(s):
     try:
@@ -25,31 +36,15 @@ def is_tailnet_ip(s):
         return False
     return ip.version == 4 and ip in TAILNET
 
-def detect_tailnet_ip():
-    for var in ("WTP_TS_IP", "WTP_HOST"):
-        v = os.environ.get(var, "")
-        if v and is_tailnet_ip(v):
-            return v.strip()
-    found = []
-    for cmd in (["ip", "-4", "-o", "addr"], ["ifconfig"]):
-        try:
-            out = subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout
-        except Exception:
-            continue
-        for m in re.finditer(r"\b100\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", out):
-            if is_tailnet_ip(m.group(0)) and m.group(0) not in found:
-                found.append(m.group(0))
-        if found:
-            break
-    if found:
-        return found[0]
-    try:
-        v = open(IPFILE).read().strip()
-        if is_tailnet_ip(v):
-            return v
-    except OSError:
-        pass
-    return None
+def network_config():
+    with open(IPFILE, encoding="utf-8") as f:
+        host = f.read().strip()
+    with open(PEERFILE, encoding="utf-8") as f:
+        peers = frozenset(f.read().split())
+    if not is_tailnet_ip(host) or not peers or any(not is_tailnet_ip(p) for p in peers):
+        raise ValueError("Invalid phone or controller Tailscale addresses")
+    # The phone itself is always allowed, so on-phone voice mode (wtp-voice) can connect.
+    return host, peers | {host}
 
 def launch(pkg):
     return ["am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-p", pkg]
@@ -93,7 +88,7 @@ HELP = (
     "  sendtext <number> <msg>    sends the SMS directly (still asks y first)\n"
     "  help | quit\n"
 )
-NUMBER_RE = re.compile(r"^\+?[0-9]{3,15}$")
+NUMBER_RE = re.compile(r"^\+?[0-9]{7,15}$")
 STREAMS = {"music", "ring", "alarm", "notification", "system", "call"}
 
 class Bad(Exception):
@@ -117,6 +112,8 @@ def check_message(msg):
 
 def parse(line):
     """Return (name, description, argv) or raise Bad. Never builds a shell string."""
+    if any(ord(c) < 32 or ord(c) == 127 for c in line):
+        raise Bad("Control characters are not allowed.")
     raw = line.strip()
     low = raw.lower()
     words = raw.split()
@@ -191,17 +188,14 @@ def parse(line):
 
     # --- app names ---
     w = [x for x in re.sub(r"[^a-z0-9 ]", " ", low).split()]
+    if any(x in w for x in ("not", "never", "dont", "don", "cancel", "stop", "no")):
+        raise Bad("Unclear or negative command. Nothing executed.")
     kept = [x for x in w if x not in FILLER]
     for cand in (" ".join(kept), " ".join(w)):
         key = cand if cand in APPS else ALIASES.get(cand)
         if key:
             label, argv = APPS[key]
             return (key, f"open {label}", argv)
-    hits = {ALIASES.get(x, x) for x in kept if x in APPS or x in ALIASES}
-    if len(hits) == 1:
-        key = hits.pop()
-        label, argv = APPS[key]
-        return (key, f"open {label}", argv)
     raise Bad("Unknown command.")
 
 def explain_failure(name, out):
@@ -214,7 +208,10 @@ def explain_failure(name, out):
 
 def run(name, argv):
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        if name == "sendtext":
+            p = subprocess.run(argv[:3], input=argv[3], capture_output=True, text=True, timeout=30)
+        else:
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=30)
     except FileNotFoundError:
         return f"FAILED: {' '.join(argv[:1])} is not available on this phone."
     except subprocess.TimeoutExpired:
@@ -223,70 +220,116 @@ def run(name, argv):
     bad = p.returncode != 0 or re.search(r"(^|\n)\s*Error|Exception|No activities found|aborted", out, re.I)
     if name == "brightness" and not bad and "permission" in out.lower():
         bad = True
-    res = ("FAILED: " if bad else "OK: ") + " ".join(shlex.quote(a) for a in argv)
-    if out:
+    res = ("FAILED: " if bad else "OK: ") + name
+    if out and name not in ("text", "sendtext", "url"):
         res += " [" + out.replace("\n", " | ")[:300] + "]"
     if bad:
         res += explain_failure(name, out)
     return res
 
-def handle(conn, addr):
-    conn.settimeout(300)
-    f = conn.makefile("rw", encoding="utf-8", newline="\n")
-    try:
-        f.write("super-phone ready. Type 'help' for commands, e.g. 'open maps'.\n"); f.flush()
-        for raw in f:
-            line = raw.strip()
-            if not line:
-                continue
-            if line.lower() in ("quit", "exit"):
-                break
-            log(f"{addr[0]} request: {line!r}")
-            try:
-                name, desc, argv = parse(line)
-            except Bad as e:
-                log(f"rejected: {e}")
-                f.write(str(e) + "\n" + HELP); f.flush(); continue
-            if name == "help":
-                f.write(HELP); f.flush(); continue
-            shown = " ".join(shlex.quote(a) for a in argv)
-            f.write(f"About to run: {desc} ({shown}). Type y to fire:\n"); f.flush()
-            ans = f.readline()
-            if ans == "":
-                log(f"{name}: client disconnected before approval -> cancelled"); break
-            if ans.strip().lower() != "y":
-                log(f"{name}: cancelled ({ans.strip()!r})")
-                f.write("Cancelled.\n"); f.flush(); continue
-            res = run(name, argv)
-            log(f"{name}: approved -> {res}")
-            f.write(res + "\n"); f.flush()
-    except (socket.timeout, ConnectionError, UnicodeError) as e:
-        log(f"{addr[0]} connection ended: {type(e).__name__}")
-    finally:
-        try: f.close()
-        except Exception: pass
-        conn.close()
+def audit_request(line):
+    head = line.split(None, 1)[0].lower() if line.split() else ""
+    if head in ("text", "sms", "sendtext", "sendsms"):
+        return head + " [recipient and body omitted]"
+    if head in ("url", "website") or "://" in line:
+        return head + " [address omitted]"
+    return line[:256]
+
+def read_line(f):
+    raw = f.readline(LIMIT + 1)
+    if not raw:
+        return None
+    if len(raw) > LIMIT or not raw.endswith(b"\n"):
+        raise Bad("Line too long or incomplete")
+    return raw.rstrip(b"\r\n").decode("utf-8", errors="strict")
+
+def handle(conn, addr, peers, executor=run):
+    peer = addr[0]
+    with conn:
+        conn.settimeout(120)
+        if peer not in peers:
+            log("connection_rejected", peer=peer)
+            return
+        f = conn.makefile("rwb", buffering=0)
+        def send(message):
+            conn.sendall((message + "\n").encode("utf-8"))
+        pending = None
+        try:
+            send("super-phone ready. Type 'help' for commands, e.g. 'open maps'.")
+            while True:
+                line = read_line(f)
+                if line is None or line.strip().lower() in ("quit", "exit"):
+                    return
+                if not line.strip():
+                    continue
+                rid = uuid.uuid4().hex
+                log("request", id=rid, peer=peer, request=audit_request(line))
+                try:
+                    name, desc, argv = parse(line)
+                except (Bad, ValueError):
+                    log("rejected", id=rid, peer=peer)
+                    send("Unknown or invalid command. Type help.")
+                    continue
+                if name == "help":
+                    log("help", id=rid, peer=peer)
+                    send(HELP.rstrip())
+                    continue
+                pending = rid
+                send(f"About to run: {desc}. Type y to fire:")
+                conn.settimeout(APPROVAL_TIMEOUT)
+                ans = read_line(f)
+                conn.settimeout(120)
+                if ans is None:
+                    log("cancelled", id=rid, reason="disconnect")
+                    pending = None
+                    return
+                if ans.strip().lower() != "y":
+                    log("cancelled", id=rid, action=name)
+                    pending = None
+                    send("Cancelled.")
+                    continue
+                log("approved", id=rid, action=name)
+                pending = None
+                try:
+                    result = executor(name, argv)
+                except Exception:
+                    result = "FAILED: action could not be executed"
+                log("result", id=rid, action=name, success=result.startswith("OK:"))
+                send(result)
+        except (OSError, UnicodeError, Bad):
+            if pending:
+                log("cancelled", id=pending, reason="timeout, disconnect or invalid approval")
+            else:
+                log("connection_ended", peer=peer, reason="timeout, disconnect or invalid line")
+        finally:
+            f.close()
 
 def main():
-    host = detect_tailnet_ip()
-    if not host and os.environ.get("WTP_ALLOW_LOCALHOST") == "1":
-        host = "127.0.0.1"   # local testing only
-    if not host:
-        msg = "wtp-listen: no Tailscale IP (100.x) found. Is Tailscale connected? Or set WTP_TS_IP=100.x.y.z"
-        print(msg, file=sys.stderr); log(msg); sys.exit(1)
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    os.umask(0o077)
     try:
-        srv.bind((host, PORT))
-    except OSError as e:
-        msg = f"wtp-listen: cannot listen on {host}:{PORT}: {e}"
-        print(msg, file=sys.stderr); log(msg); sys.exit(1)
-    srv.listen(5)
-    log(f"listening on {host}:{PORT}")
-    print(f"wtp-listen listening on {host}:{PORT}")
+        host, peers = network_config()
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((host, PORT))  # Never bind all interfaces or fall back to Wi-Fi.
+        srv.listen(4)
+    except (OSError, ValueError) as e:
+        print(f"wtp-listen: not started: {e}", file=sys.stderr)
+        sys.exit(1)
+    with open(READY, "w", encoding="utf-8") as f:
+        f.write(f"{os.getpid()} {host} {PORT}\n")
+    log("listening", address=host, port=PORT)
+    print(f"wtp-listen listening on {host}:{PORT}", flush=True)
+    def worker(conn, addr):
+        try:
+            handle(conn, addr, peers)
+        finally:
+            SLOTS.release()
     while True:
         conn, addr = srv.accept()
-        threading.Thread(target=handle, args=(conn, addr), daemon=True).start()
+        if not SLOTS.acquire(blocking=False):
+            conn.close()
+            continue
+        threading.Thread(target=worker, args=(conn, addr), daemon=True).start()
 
 if __name__ == "__main__":
     main()
