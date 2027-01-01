@@ -1,0 +1,292 @@
+#!/data/data/com.termux/files/usr/bin/python
+# wtp-listen: text-command listener for an Android phone (Termux).
+# Listens ONLY on the phone's Tailscale IP, port 7777 by default.
+# Every action comes from a fixed table or a strictly validated argument list,
+# and runs only after the client answers "y" to "About to run: ... Type y to fire:".
+# Restart: ~/bin/wtp-listen &
+import datetime, ipaddress, os, re, shlex, socket, subprocess, sys, threading
+from urllib.parse import quote, urlparse
+
+PORT = int(os.environ.get("WTP_PORT", "7777"))
+STATE = os.path.expanduser("~/.wtp-exec")
+LOG = os.path.join(STATE, "log.txt")
+IPFILE = os.path.join(STATE, "tailscale_ip")
+TAILNET = ipaddress.ip_network("100.64.0.0/10")
+
+def log(msg):
+    os.makedirs(STATE, exist_ok=True)
+    with open(LOG, "a") as f:
+        f.write(datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+
+def is_tailnet_ip(s):
+    try:
+        ip = ipaddress.ip_address(s.strip())
+    except ValueError:
+        return False
+    return ip.version == 4 and ip in TAILNET
+
+def detect_tailnet_ip():
+    for var in ("WTP_TS_IP", "WTP_HOST"):
+        v = os.environ.get(var, "")
+        if v and is_tailnet_ip(v):
+            return v.strip()
+    found = []
+    for cmd in (["ip", "-4", "-o", "addr"], ["ifconfig"]):
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout
+        except Exception:
+            continue
+        for m in re.finditer(r"\b100\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", out):
+            if is_tailnet_ip(m.group(0)) and m.group(0) not in found:
+                found.append(m.group(0))
+        if found:
+            break
+    if found:
+        return found[0]
+    try:
+        v = open(IPFILE).read().strip()
+        if is_tailnet_ip(v):
+            return v
+    except OSError:
+        pass
+    return None
+
+def launch(pkg):
+    return ["am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-p", pkg]
+
+# Apps: keyword -> (label, argv)
+APPS = {
+    "maps":      ("Google Maps", launch("com.google.android.apps.maps")),
+    "chrome":    ("Chrome", launch("com.android.chrome")),
+    "youtube":   ("YouTube", launch("com.google.android.youtube")),
+    "gmail":     ("Gmail", launch("com.google.android.gm")),
+    "camera":    ("Camera", ["am", "start", "-a", "android.media.action.STILL_IMAGE_CAMERA"]),
+    "settings":  ("Settings", ["am", "start", "-a", "android.settings.SETTINGS"]),
+    "phone":     ("Phone dialer", ["am", "start", "-a", "android.intent.action.DIAL"]),
+    "messages":  ("Messages", ["am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.APP_MESSAGING"]),
+    "termux":    ("Termux", ["am", "start", "-n", "com.termux/.app.TermuxActivity"]),
+    "tailscale": ("Tailscale", launch("com.tailscale.ipn")),
+    "home":      ("Home screen", ["am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME"]),
+}
+ALIASES = {
+    "map": "maps", "google maps": "maps", "googlemaps": "maps",
+    "browser": "chrome", "google chrome": "chrome", "internet": "chrome",
+    "you tube": "youtube",
+    "email": "gmail", "mail": "gmail",
+    "setting": "settings",
+    "dialer": "phone", "dial": "phone",
+    "message": "messages", "texts": "messages", "messaging": "messages",
+    "terminal": "termux",
+    "home screen": "home", "launcher": "home",
+}
+FILLER = {"open", "launch", "start", "pull", "up", "bring", "show", "go", "to", "the", "my",
+          "please", "app", "uh", "um", "hey", "can", "you", "gimme", "give", "me", "run", "set"}
+
+HELP = (
+    "Commands:\n"
+    "  open <app>                 apps: " + ", ".join(sorted(APPS)) + "\n"
+    "  brightness <0-255|0-100%>  e.g. brightness 40%\n"
+    "  torch on|off               flashlight\n"
+    "  volume <0-15> [stream]     stream: music (default), ring, alarm, notification, system, call\n"
+    "  url <https://...>          open a web page\n"
+    "  text <number> <message>    opens the SMS app prefilled; you tap Send\n"
+    "  sendtext <number> <msg>    sends the SMS directly (still asks y first)\n"
+    "  help | quit\n"
+)
+NUMBER_RE = re.compile(r"^\+?[0-9]{3,15}$")
+STREAMS = {"music", "ring", "alarm", "notification", "system", "call"}
+
+class Bad(Exception):
+    pass
+
+def clean_number(n):
+    n = re.sub(r"[\s\-().]", "", n)
+    if not NUMBER_RE.match(n):
+        raise Bad("That phone number doesn't look right. Use digits, optionally starting with +.")
+    return n
+
+def check_message(msg):
+    msg = msg.strip()
+    if not msg:
+        raise Bad("The message is empty.")
+    if len(msg) > 500:
+        raise Bad("The message is too long (max 500 characters).")
+    if any(ord(c) < 32 and c not in "\n" for c in msg):
+        raise Bad("The message contains unsupported characters.")
+    return msg
+
+def parse(line):
+    """Return (name, description, argv) or raise Bad. Never builds a shell string."""
+    raw = line.strip()
+    low = raw.lower()
+    words = raw.split()
+    head = words[0].lower() if words else ""
+
+    # --- commands with arguments ---
+    if head in ("brightness",) or (head == "set" and len(words) > 1 and words[1].lower() == "brightness"):
+        args = words[1:] if head == "brightness" else words[2:]
+        args = [a for a in args if a.lower() != "to"]
+        if len(args) != 1:
+            raise Bad("Usage: brightness <0-255 or 0-100%>")
+        v = args[0].lower().replace("percent", "%")
+        if v.endswith("%"):
+            num = v[:-1]
+            if not num.isdigit() or not 0 <= int(num) <= 100:
+                raise Bad("Brightness percent must be 0-100.")
+            level = round(int(num) * 255 / 100)
+        else:
+            if not v.isdigit() or not 0 <= int(v) <= 255:
+                raise Bad("Brightness must be 0-255, or 0-100%.")
+            level = int(v)
+        return ("brightness", f"set brightness to {level}/255", ["termux-brightness", str(level)])
+
+    if head in ("torch", "flashlight"):
+        if len(words) != 2 or words[1].lower() not in ("on", "off"):
+            raise Bad("Usage: torch on  or  torch off")
+        st = words[1].lower()
+        return ("torch", f"turn flashlight {st}", ["termux-torch", st])
+
+    if head == "volume" or (head == "set" and len(words) > 1 and words[1].lower() == "volume"):
+        args = words[1:] if head == "volume" else words[2:]
+        args = [a for a in args if a.lower() != "to"]
+        stream = "music"
+        if len(args) == 2:
+            if args[1].lower() in STREAMS: stream = args[1].lower()
+            elif args[0].lower() in STREAMS: stream, args = args[0].lower(), [args[1]]
+            else: raise Bad("Unknown volume stream.")
+        elif len(args) != 1:
+            raise Bad("Usage: volume <0-15> [music|ring|alarm|notification|system|call]")
+        if not args[0].isdigit() or not 0 <= int(args[0]) <= 15:
+            raise Bad("Volume must be a whole number 0-15.")
+        return ("volume", f"set {stream} volume to {int(args[0])}", ["termux-volume", stream, str(int(args[0]))])
+
+    if head in ("url", "website") or (head in ("open", "go") and len(words) > 1 and (words[1].lower() in ("url", "website") or words[1].lower().startswith(("http://", "https://")))):
+        rest = words[1:]
+        if rest and rest[0].lower() in ("url", "website", "to"):
+            rest = rest[1:]
+        if len(rest) != 1:
+            raise Bad("Usage: url <https://example.com>")
+        u = rest[0]
+        if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", u) and not re.match(r"^https?://", u, re.I):
+            raise Bad("Only http:// or https:// web addresses are allowed.")
+        if not re.match(r"^https?://", u, re.I):
+            u = "https://" + u
+        p = urlparse(u)
+        if p.scheme not in ("http", "https") or not p.hostname or not re.match(r"^[A-Za-z0-9.-]+$", p.hostname) or re.search(r"[\s\"'`<>]", u) or len(u) > 2000:
+            raise Bad("That doesn't look like a valid http(s) web address.")
+        return ("url", f"open web page {u}", ["am", "start", "-a", "android.intent.action.VIEW", "-d", u])
+
+    if head in ("text", "sms", "sendtext", "sendsms") and len(words) >= 2:
+        if len(words) < 3:
+            raise Bad("Usage: text <number> <message>")
+        num = clean_number(words[1])
+        msg = check_message(raw.split(None, 2)[2])
+        if head in ("sendtext", "sendsms"):
+            return ("sendtext", f"DIRECTLY SEND an SMS to {num} saying \"{msg}\"", ["termux-sms-send", "-n", num, msg])
+        return ("text", f"open the SMS app with a text to {num} saying \"{msg}\" (you tap Send)",
+                ["am", "start", "-a", "android.intent.action.SENDTO", "-d", "smsto:" + num, "--es", "sms_body", msg])
+
+    if head in ("help", "?"):
+        return ("help", "", None)
+
+    # --- app names ---
+    w = [x for x in re.sub(r"[^a-z0-9 ]", " ", low).split()]
+    kept = [x for x in w if x not in FILLER]
+    for cand in (" ".join(kept), " ".join(w)):
+        key = cand if cand in APPS else ALIASES.get(cand)
+        if key:
+            label, argv = APPS[key]
+            return (key, f"open {label}", argv)
+    hits = {ALIASES.get(x, x) for x in kept if x in APPS or x in ALIASES}
+    if len(hits) == 1:
+        key = hits.pop()
+        label, argv = APPS[key]
+        return (key, f"open {label}", argv)
+    raise Bad("Unknown command.")
+
+def explain_failure(name, out):
+    low = out.lower()
+    if name in ("brightness", "torch", "volume", "sendtext") and (
+            "permission" in low or "not installed" in low or "api" in low and "error" in low or "connection" in low):
+        return (" This needs the Termux:API app (installed from the same source as Termux)"
+                + (" and, for brightness, the 'Modify system settings' permission for Termux:API." if name == "brightness" else "."))
+    return ""
+
+def run(name, argv):
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    except FileNotFoundError:
+        return f"FAILED: {' '.join(argv[:1])} is not available on this phone."
+    except subprocess.TimeoutExpired:
+        return "FAILED: the command timed out."
+    out = (p.stdout + p.stderr).strip()
+    bad = p.returncode != 0 or re.search(r"(^|\n)\s*Error|Exception|No activities found|aborted", out, re.I)
+    if name == "brightness" and not bad and "permission" in out.lower():
+        bad = True
+    res = ("FAILED: " if bad else "OK: ") + " ".join(shlex.quote(a) for a in argv)
+    if out:
+        res += " [" + out.replace("\n", " | ")[:300] + "]"
+    if bad:
+        res += explain_failure(name, out)
+    return res
+
+def handle(conn, addr):
+    conn.settimeout(300)
+    f = conn.makefile("rw", encoding="utf-8", newline="\n")
+    try:
+        f.write("super-phone ready. Type 'help' for commands, e.g. 'open maps'.\n"); f.flush()
+        for raw in f:
+            line = raw.strip()
+            if not line:
+                continue
+            if line.lower() in ("quit", "exit"):
+                break
+            log(f"{addr[0]} request: {line!r}")
+            try:
+                name, desc, argv = parse(line)
+            except Bad as e:
+                log(f"rejected: {e}")
+                f.write(str(e) + "\n" + HELP); f.flush(); continue
+            if name == "help":
+                f.write(HELP); f.flush(); continue
+            shown = " ".join(shlex.quote(a) for a in argv)
+            f.write(f"About to run: {desc} ({shown}). Type y to fire:\n"); f.flush()
+            ans = f.readline()
+            if ans == "":
+                log(f"{name}: client disconnected before approval -> cancelled"); break
+            if ans.strip().lower() != "y":
+                log(f"{name}: cancelled ({ans.strip()!r})")
+                f.write("Cancelled.\n"); f.flush(); continue
+            res = run(name, argv)
+            log(f"{name}: approved -> {res}")
+            f.write(res + "\n"); f.flush()
+    except (socket.timeout, ConnectionError, UnicodeError) as e:
+        log(f"{addr[0]} connection ended: {type(e).__name__}")
+    finally:
+        try: f.close()
+        except Exception: pass
+        conn.close()
+
+def main():
+    host = detect_tailnet_ip()
+    if not host and os.environ.get("WTP_ALLOW_LOCALHOST") == "1":
+        host = "127.0.0.1"   # local testing only
+    if not host:
+        msg = "wtp-listen: no Tailscale IP (100.x) found. Is Tailscale connected? Or set WTP_TS_IP=100.x.y.z"
+        print(msg, file=sys.stderr); log(msg); sys.exit(1)
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        srv.bind((host, PORT))
+    except OSError as e:
+        msg = f"wtp-listen: cannot listen on {host}:{PORT}: {e}"
+        print(msg, file=sys.stderr); log(msg); sys.exit(1)
+    srv.listen(5)
+    log(f"listening on {host}:{PORT}")
+    print(f"wtp-listen listening on {host}:{PORT}")
+    while True:
+        conn, addr = srv.accept()
+        threading.Thread(target=handle, args=(conn, addr), daemon=True).start()
+
+if __name__ == "__main__":
+    main()

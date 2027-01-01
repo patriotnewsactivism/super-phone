@@ -1,0 +1,14 @@
+# build outputs, SDK toolchain, signing material - never shipped
+android/build/
+android/.toolchain/
+android/dist/*.apk
+android/dist/*.idsig
+android/dist/*.apk.sha256
+android/check_align.py
+drive/*.apk
+drive/SHA256SUMS
+*.keystore
+*.jks
+*.idsig
+__pycache__/
+*.pyc

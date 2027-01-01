@@ -1,0 +1,37 @@
+Super-Phone v0.1 — install sheet (Android phone)
+=================================================
+
+WHAT THIS IS
+A single-screen app. Tap Speak, say an app (e.g. "open maps"), and a dialog shows
+the exact app and package. Only "Yes" launches anything. No permissions are requested.
+
+BEFORE YOU INSTALL — verify the file
+1. Copy SuperPhone-v0.1.apk to the phone (or download it here).
+2. In Termux, run:
+     sha256sum /path/to/SuperPhone-v0.1.apk
+   It must print exactly:
+     d3f857a9fab3c38303ec17e4a8a6cf91213d3c3f3b36ab7c9fb3be54b
+   If it differs, stop and re-download. Do not install a file that doesn't match.
+3. Install: tap the file, allow "install unknown apps" for the app you used
+   (Files / email / Drive — that's a per-source setting), then install.
+
+REQUIREMENTS
+Android 9 (API 28) or newer. No account, no internet permission, no permissions.
+
+WHAT TO TEST (report back what you see)
+1. Speak "open maps" -> dialog "Open Google Maps?" showing package
+   com.google.android.apps.maps -> Yes -> Maps opens.
+2. Speak "do not open maps" -> it should refuse, nothing opens.
+3. Speak "don't open maps" or "don open maps" -> it should refuse, nothing opens.
+4. Speak "open maps and chrome" -> it should refuse, nothing opens.
+5. Speak "open maps maps" -> it should refuse (repeated words), nothing opens.
+6. Speak "open maps blah" -> it should refuse (part not understood), nothing opens.
+7. Tap No on a real prompt -> "Cancelled. Nothing was opened."
+
+WHAT IT DOES NOT DO YET
+No SMS, no settings changes, no URLs, no background listening, no voice
+confirmation. Those are later phases, each with its own permission and review.
+
+IF SOMETHING GOES WRONG
+Send the exact text on screen (or a screenshot) — do not reinstall repeatedly.
+The app writes decisions to an app-private log, not to a shared location.
